@@ -1,0 +1,127 @@
+using System.Runtime.InteropServices;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Buffers.Binary;
+class Pen
+{
+    [StructLayout(LayoutKind.Explicit, Size = 152)]
+    struct P
+    {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(8)] public uint kind;
+        [FieldOffset(12)] public uint id;
+        [FieldOffset(20)] public uint flags;
+        [FieldOffset(40)] public int x;
+        [FieldOffset(44)] public int y;
+        [FieldOffset(108)] public uint mask;
+        [FieldOffset(112)] public uint pressure;
+    }
+    [DllImport("user32.dll")] static extern IntPtr CreateSyntheticPointerDevice(uint t, uint n, uint m);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool InjectSyntheticPointerInput(IntPtr d, ref P p, uint n);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int n);
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    static long visible; public static bool Active => Interlocked.Read(ref visible) > 0 && Environment.TickCount64 - Interlocked.Read(ref visible) < 400;
+    static readonly object gate = new();
+    static async Task ReadPen(int w, int h, IntPtr d)
+    {
+        string adb = Environment.GetEnvironmentVariable("DOTPAD_ADB") ?? "adb";
+        int Axis(string name) => int.Parse(Environment.GetEnvironmentVariable("DOTPAD_" + name) ?? throw new Exception("Use Start.ps1"));
+        int maxX = Axis("X"), maxY = Axis("Y"), maxP = Axis("PRESSURE");
+        using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(adb, "exec-out cat /dev/input/" + (Environment.GetEnvironmentVariable("DOTPAD_EVENT") ?? throw new Exception("Missing pen device"))) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { if (!proc.HasExited) proc.Kill(); } catch { } };
+        bool down = false, armed = true, contact = false, hover = false;
+        int x = -1, y = -1, pressure = 0, frames = 0, peak = 0;
+        P p = new() { type = 3, kind = 3, id = 1, mask = 1 };
+        bool send(uint flags)
+        {
+            p.flags = flags;
+            if (InjectSyntheticPointerInput(d, ref p, 1)) return true;
+            Console.WriteLine($"Error {flags} {Marshal.GetLastWin32Error()}"); return false;
+        }
+        void lift()
+        {
+            if (!down) return;
+            p.pressure = 0;
+            if (!send(0x40000)) return;
+            down = false; Console.WriteLine($"up {frames} peak {peak}");
+        }
+        void stop() { armed = false; lift(); Marker.At(-1, -1); }
+        using var timer = new System.Threading.Timer(_ => { lock (gate) { if (!Active && (down || armed)) stop(); } }, null, 150, 150);
+        try
+        {
+            var stream = proc.StandardOutput.BaseStream;
+            byte[] data = new byte[24];
+            Console.WriteLine("Direct USB ready");
+            while (true)
+            {
+                await stream.ReadExactlyAsync(data);
+                int type = BitConverter.ToUInt16(data, 16), code = BitConverter.ToUInt16(data, 18), v = BitConverter.ToInt32(data, 20);
+                if (type == 3)
+                {
+                    if (code == 0) x = v; if (code == 1) y = v; if (code == 25) hover = v == 1; if (code == 24) pressure = v;
+                }
+                if (type == 1 && code == 320 && v == 0) { hover = false; contact = false; pressure = 0; }
+                if (type == 1 && code == 330) contact = v != 0;
+                if (type != 0 || code != 0) continue;
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                lock (gate)
+                {
+                    if (!Active) { if (armed || down) stop(); continue; }
+                    if (!contact) { lift(); armed = true; }
+                    if (!contact && !hover) { Marker.At(-1, -1); continue; }
+                    if (x < 0 || x > maxX || y < 0 || y > maxY) continue;
+                    int px = (maxY - y) * (w - 1) / maxY, py = x * (h - 1) / maxX;
+                    if (contact && armed)
+                    {
+                        p.x = px; p.y = py; p.pressure = (uint)Math.Clamp(pressure * 1024 / maxP, 1, 1024);
+                        if (!down)
+                        {
+                            frames = peak = 0; down = send(0x10006);
+                            Console.WriteLine($"down {System.Diagnostics.Stopwatch.GetElapsedTime(now).TotalMilliseconds:F3}");
+                        }
+                        else send(0x20006);
+                        frames++; peak = Math.Max(peak, (int)p.pressure);
+                    }
+                    else if (!contact && !down) SetCursorPos(px, py);
+                    Marker.At(px, py);
+                }
+            }
+        }
+        catch (Exception e) { Console.WriteLine("USB stopped " + e.Message); }
+        finally { lock (gate) stop(); }
+    }
+    static async Task Main()
+    {
+        SetProcessDpiAwarenessContext(-4);
+        int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+        var d = CreateSyntheticPointerDevice(3, 1, 3);
+        if (d == 0) throw new Exception("Pen unavailable");
+        Marker.Start();
+        var reader = ReadPen(w, h, d);
+        byte[] state = new byte[1];
+        bool enabled = false;
+        int failures = 0;
+        while (!reader.IsCompleted)
+        {
+            try
+            {
+                using var socket = new System.Net.Sockets.TcpClient();
+                await socket.ConnectAsync("127.0.0.1", int.Parse(Environment.GetEnvironmentVariable("DOTPAD_PORT")));
+                using var link = socket.GetStream();
+                while (!reader.IsCompleted)
+                {
+                    using var timeout = new CancellationTokenSource(1200);
+                    await link.ReadExactlyAsync(state, timeout.Token);
+                    failures = 0;
+                    Interlocked.Exchange(ref visible, state[0] == 1 ? Environment.TickCount64 : 0);
+                    if (enabled != (state[0] == 1)) { enabled = !enabled; Console.WriteLine("Enabled " + enabled); }
+                }
+            }
+            catch (Exception) { if (++failures > 30) break; }
+            finally { Interlocked.Exchange(ref visible, 0); if (enabled) { enabled = false; Console.WriteLine("Enabled False"); } }
+            await Task.Delay(180);
+        }
+    }
+}
+

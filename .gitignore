@@ -1,0 +1,13 @@
+**/bin/
+**/obj/
+**/classes/
+**/dex/
+*.apk*
+*.zip
+*.dpapi
+*.p12
+*.keystore
+*.jks
+*.log
+*.bak
+.env

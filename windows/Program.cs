@@ -20,7 +20,7 @@ class Pen
     [DllImport("user32.dll", SetLastError = true)] static extern bool InjectSyntheticPointerInput(IntPtr d, ref P p, uint n);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int n);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
-    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    const uint InRange = 2, Update = 0x20000, Up = 0x40000;
     static long visible; public static bool Active => Interlocked.Read(ref visible) > 0 && Environment.TickCount64 - Interlocked.Read(ref visible) < 400;
     static readonly object gate = new();
     static async Task ReadPen(int w, int h, IntPtr d)
@@ -30,7 +30,7 @@ class Pen
         int maxX = Axis("X"), maxY = Axis("Y"), maxP = Axis("PRESSURE");
         using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(adb, "exec-out cat /dev/input/" + (Environment.GetEnvironmentVariable("DOTPAD_EVENT") ?? throw new Exception("Missing pen device"))) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
         AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { if (!proc.HasExited) proc.Kill(); } catch { } };
-        bool down = false, armed = true, contact = false, hover = false;
+        bool inRange = false, down = false, armed = true, contact = false, hover = false;
         int x = -1, y = -1, pressure = 0, frames = 0, peak = 0;
         P p = new() { type = 3, kind = 3, id = 1, mask = 1 };
         bool send(uint flags)
@@ -39,14 +39,20 @@ class Pen
             if (InjectSyntheticPointerInput(d, ref p, 1)) return true;
             Console.WriteLine($"Error {flags} {Marshal.GetLastWin32Error()}"); return false;
         }
-        void lift()
+        void lift(bool stayInRange)
         {
             if (!down) return;
             p.pressure = 0;
-            if (!send(0x40000)) return;
+            if (!send(stayInRange ? Up | InRange : Up)) return;
+            inRange = stayInRange;
             down = false; Console.WriteLine($"up {frames} peak {peak}");
         }
-        void stop() { armed = false; lift(); Marker.At(-1, -1); }
+        void leave()
+        {
+            if (inRange && !down && send(Update)) inRange = false;
+            Marker.At(-1, -1);
+        }
+        void stop() { armed = false; lift(false); leave(); }
         using var timer = new System.Threading.Timer(_ => { lock (gate) { if (!Active && (down || armed)) stop(); } }, null, 150, 150);
         try
         {
@@ -68,8 +74,8 @@ class Pen
                 lock (gate)
                 {
                     if (!Active) { if (armed || down) stop(); continue; }
-                    if (!contact) { lift(); armed = true; }
-                    if (!contact && !hover) { Marker.At(-1, -1); continue; }
+                    if (!contact) { lift(hover); armed = true; }
+                    if (!contact && !hover) { leave(); continue; }
                     if (x < 0 || x > maxX || y < 0 || y > maxY) continue;
                     int px = (maxY - y) * (w - 1) / maxY, py = x * (h - 1) / maxX;
                     if (contact && armed)
@@ -83,7 +89,16 @@ class Pen
                         else send(0x20006);
                         frames++; peak = Math.Max(peak, (int)p.pressure);
                     }
-                    else if (!contact && !down) SetCursorPos(px, py);
+                    else if (!contact && !down)
+                    {
+                        // Keep hover and strokes on the same Windows Ink pointer.
+                        p.x = px; p.y = py; p.pressure = 0;
+                        if (send(Update | InRange) && !inRange)
+                        {
+                            inRange = true;
+                            Console.WriteLine("Pen hover");
+                        }
+                    }
                     Marker.At(px, py);
                 }
             }
@@ -124,4 +139,3 @@ class Pen
         }
     }
 }
-

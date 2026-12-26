@@ -8,7 +8,19 @@ sealed class Marker : Form
     protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x080800A0; return c; } }
     static Marker instance;
     static int packed = -1, pending;
-    static long tick;
+    [StructLayout(LayoutKind.Sequential)]
+    struct CursorInfo
+    {
+        public int size, flags;
+        public IntPtr handle;
+        public Point position;
+    }
+    [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo info);
+    static bool NativeCursorVisible()
+    {
+        var info = new CursorInfo { size = Marshal.SizeOf<CursorInfo>() };
+        return GetCursorInfo(ref info) && (info.flags & 1) != 0 && info.handle != IntPtr.Zero;
+    }
     public static void Start()
     {
         var t = new Thread(() => { var f = new Marker(); var handle = f.Handle; instance = f; Console.WriteLine("Ring ready"); Application.Run(); });
@@ -16,18 +28,18 @@ sealed class Marker : Form
     }
     public static void At(int x, int y)
     {
-        Interlocked.Exchange(ref tick, Environment.TickCount64);
+
         Volatile.Write(ref packed, x < 0 ? -1 : (x << 16) | y);
         var f = instance;
         if (f != null && Interlocked.Exchange(ref pending, 1) == 0) f.BeginInvoke((Action)f.Render);
     }
-    readonly System.Windows.Forms.Timer timer = new() { Interval = 150 };
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 32 };
     Marker()
     {
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
         AutoScaleMode = AutoScaleMode.None; StartPosition = FormStartPosition.Manual;
         BackColor = TransparencyKey = Color.Magenta; ClientSize = new Size(25, 25);
-        timer.Tick += (_, _) => { if (Visible && !Pen.Active) Hide(); }; timer.Start();
+        timer.Tick += (_, _) => { if (Volatile.Read(ref packed) >= 0 && Visible != (Pen.Active && !NativeCursorVisible())) Render(); }; timer.Start();
     }
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -39,11 +51,9 @@ sealed class Marker : Form
     void Render()
     {
         Interlocked.Exchange(ref pending, 0); int v = Volatile.Read(ref packed);
-        if (v < 0) { Hide(); return; }
+        if (v < 0 || !Pen.Active || NativeCursorVisible()) { if (Visible) Hide(); return; }
         int x = (v >> 16) - 12, y = (v & 65535) - 12;
         if (!Visible) { Location = new Point(x, y); Show(); }
         if (SetWindowPos(Handle, new IntPtr(-1), x, y, 0, 0, 0x11) && ++seen % 250 == 1) Console.WriteLine("Ring moved " + seen);
     }
 }
-
-

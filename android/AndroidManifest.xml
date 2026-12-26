@@ -1,8 +1,6 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.allen050121.dotpad" android:versionCode="2" android:versionName="1.1">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.allen050121.dotpad" android:versionCode="4" android:versionName="1.2.1">
 <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35"/>
 <application android:enableOnBackInvokedCallback="true" android:label="点阵数位板" android:icon="@drawable/dots" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" android:allowBackup="false">
-<activity android:name=".Pad" android:exported="true" android:launchMode="singleTask" android:screenOrientation="reverseLandscape" android:resizeableActivity="false" android:configChanges="orientation|screenSize|keyboardHidden">
+<activity android:name=".Pad" android:exported="true" android:launchMode="singleTask" android:screenOrientation="fullSensor" android:resizeableActivity="false" android:configChanges="orientation|screenSize|keyboardHidden">
 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
 </activity></application></manifest>
-
-

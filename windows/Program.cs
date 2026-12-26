@@ -22,6 +22,23 @@ class Pen
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
     const uint InRange = 2, Update = 0x20000, Up = 0x40000;
     static long visible; public static bool Active => Interlocked.Read(ref visible) > 0 && Environment.TickCount64 - Interlocked.Read(ref visible) < 400;
+    static int rotation = 3, generation;
+    static int DecodeRotation(byte state) => state switch
+    {
+        1 => 3, 2 => 0, 3 => 1, 4 => 2, _ => -1
+    };
+    static (int, int) MapPen(int x, int y, int maxX, int maxY, int width, int height, int orientation)
+    {
+        int Scale(int v, int max, int size) => (int)((long)v * (size - 1) / max);
+        return orientation switch
+        {
+            0 => (Scale(x,maxX,width), Scale(y,maxY,height)),
+            1 => (Scale(y,maxY,width), Scale(maxX-x,maxX,height)),
+            2 => (Scale(maxX-x,maxX,width), Scale(maxY-y,maxY,height)),
+            3 => (Scale(maxY-y,maxY,width), Scale(x,maxX,height)),
+            _ => throw new ArgumentOutOfRangeException(nameof(orientation))
+        };
+    }
     static readonly object gate = new();
     static async Task ReadPen(int w, int h, IntPtr d)
     {
@@ -31,6 +48,7 @@ class Pen
         using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(adb, "exec-out cat /dev/input/" + (Environment.GetEnvironmentVariable("DOTPAD_EVENT") ?? throw new Exception("Missing pen device"))) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
         AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { if (!proc.HasExited) proc.Kill(); } catch { } };
         bool inRange = false, down = false, armed = true, contact = false, hover = false;
+        int seenGeneration = 0;
         int x = -1, y = -1, pressure = 0, frames = 0, peak = 0;
         P p = new() { type = 3, kind = 3, id = 1, mask = 1 };
         bool send(uint flags)
@@ -53,7 +71,16 @@ class Pen
             Marker.At(-1, -1);
         }
         void stop() { armed = false; lift(false); leave(); }
-        using var timer = new System.Threading.Timer(_ => { lock (gate) { if (!Active && (down || armed)) stop(); } }, null, 150, 150);
+        void syncRotation()
+        {
+            if (seenGeneration == generation) return;
+            seenGeneration = generation;
+            stop();
+            armed = !contact;
+        }
+        using var timer = new System.Threading.Timer(_ => {
+            lock (gate) { syncRotation(); if (!Active && (down || armed)) stop(); }
+        }, null, 50, 50);
         try
         {
             var stream = proc.StandardOutput.BaseStream;
@@ -73,11 +100,12 @@ class Pen
                 long now = System.Diagnostics.Stopwatch.GetTimestamp();
                 lock (gate)
                 {
+                    syncRotation();
                     if (!Active) { if (armed || down) stop(); continue; }
                     if (!contact) { lift(hover); armed = true; }
                     if (!contact && !hover) { leave(); continue; }
                     if (x < 0 || x > maxX || y < 0 || y > maxY) continue;
-                    int px = (maxY - y) * (w - 1) / maxY, py = x * (h - 1) / maxX;
+                    var (px, py) = MapPen(x, y, maxX, maxY, w, h, rotation);
                     if (contact && armed)
                     {
                         p.x = px; p.y = py; p.pressure = (uint)Math.Clamp(pressure * 1024 / maxP, 1, 1024);
@@ -116,7 +144,7 @@ class Pen
         var reader = ReadPen(w, h, d);
         byte[] state = new byte[1];
         bool enabled = false;
-        int failures = 0;
+        int failures = 0, lastOrientation = -1;
         while (!reader.IsCompleted)
         {
             try
@@ -129,8 +157,22 @@ class Pen
                     using var timeout = new CancellationTokenSource(1200);
                     await link.ReadExactlyAsync(state, timeout.Token);
                     failures = 0;
-                    Interlocked.Exchange(ref visible, state[0] == 1 ? Environment.TickCount64 : 0);
-                    if (enabled != (state[0] == 1)) { enabled = !enabled; Console.WriteLine("Enabled " + enabled); }
+                    int next = DecodeRotation(state[0]);
+                    lock (gate)
+                    {
+                        if (next >= 0 && next != rotation)
+                        {
+                            rotation = next;
+                            generation++;
+                        }
+                        Interlocked.Exchange(ref visible, next >= 0 ? Environment.TickCount64 : 0);
+                    }
+                    if (enabled != (next >= 0)) { enabled = next >= 0; Console.WriteLine("Enabled " + enabled); }
+                    if (next >= 0 && lastOrientation != next)
+                    {
+                        lastOrientation = next;
+                        Console.WriteLine($"Rotation {90 * next}");
+                    }
                 }
             }
             catch (Exception) { if (++failures > 30) break; }
